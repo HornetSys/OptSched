@@ -273,6 +273,10 @@ private:
   int fixed_bias;
   double bias_ratio;
   double local_decay;
+  // Blend strength for the learned instruction-scorer (aco_ml_weights.h);
+  // 0 disables it (pure heuristic/pheromone score). Only read when
+  // USE_ML_SCORE is compiled in.
+  double mlBlendAlpha_;
   float decay_factor;
   int noImprovementMax;
   bool print_aco_trace;

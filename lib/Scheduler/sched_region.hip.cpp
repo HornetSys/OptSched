@@ -290,9 +290,13 @@ FUNC_RESULT SchedRegion::FindOptimalSchedule(
   stats::problemSize.Record(dataDepGraph_->GetInstCnt());
 
   const auto *GraphTransformations = dataDepGraph_->GetGraphTrans();
-  // transitive closure is used for ready list sizing
-  if (AcoSchedulerEnabled || BbSchedulerEnabled || GraphTransformations->size() > 0 || 
-      spillCostFunc_ == SCF_SLIL)
+  // Transitive closure is used for ready list sizing. The heuristic
+  // scheduler's ready-list-upper-bound computation below (guarded by
+  // ACO_READY_LIST_UB) calls GetRcrsvPrdcsrCnt()/GetRcrsvScsrCnt() whenever
+  // it runs, regardless of whether ACO is enabled, so it needs the
+  // transitive closure too.
+  if (AcoSchedulerEnabled || BbSchedulerEnabled || HeuristicSchedulerEnabled ||
+      GraphTransformations->size() > 0 || spillCostFunc_ == SCF_SLIL)
     needTransitiveClosure = true;
 
   rslt = dataDepGraph_->SetupForSchdulng(needTransitiveClosure);

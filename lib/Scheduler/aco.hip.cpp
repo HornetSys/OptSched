@@ -58,7 +58,106 @@ double RandDouble(double min, double max) {
 //#endif
 
 #define RUN_PCPU 1
-#define NO_CPU_THREADS 8
+#define NO_CPU_THREADS 1
+
+// Training-data collection for an ML-guided instruction-selection model.
+// Logs one row per ACO pick to training_data/steps.csv and one row per
+// completed ant to training_data/outcomes.csv. Zero overhead when 0.
+#define COLLECT_TRAINING_DATA 1
+
+#if COLLECT_TRAINING_DATA
+#include <cstdio>
+#include <fstream>
+#include <mutex>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// Kernel names in DagID are long mangled C++ templates; repeating them on
+// every row bloats the CSVs a lot. We replace region_id with a short
+// "<pid>-<counter>" token and record the id->name mapping once per region
+// in regions.csv instead.
+namespace TrainingData {
+static std::mutex g_mtx;
+static std::atomic<long long> g_nextAntId{0};
+thread_local std::vector<std::string> tlSteps;
+thread_local long long tlAntId = -1;
+thread_local int tlStep = 0;
+thread_local std::string tlRegionId;
+
+inline const char *StepsPath() { return "training_data/steps.csv"; }
+inline const char *OutcomesPath() { return "training_data/outcomes.csv"; }
+inline const char *RegionsPath() { return "training_data/regions.csv"; }
+static const char *kStepsHeader =
+    "region_id,ant_id,step,cycle,rp_cost,ready_list_size,chosen_inst_num,"
+    "chosen_heur,chosen_phero,chosen_ready_on,max_heur_in_rl,"
+    "max_phero_in_rl,used_max_score";
+static const char *kOutcomesHeader =
+    "region_id,ant_id,final_spill_cost,final_exec_cost,schedule_length,"
+    "stalls,terminated_early,final_occupancy";
+static const char *kRegionsHeader = "region_id,dag_id";
+
+// Compact %g formatting instead of std::to_string's fixed 6-decimal output.
+inline std::string Fmt(double v) {
+  char buf[32];
+  snprintf(buf, sizeof(buf), "%.4g", v);
+  return buf;
+}
+
+// Buffers/maps are only touched under g_mtx, at ant-finish time (or once per
+// never-before-seen region); the hot per-step path never locks.
+inline void Flush(const char *path, const char *header,
+                   std::vector<std::string> &lines) {
+  std::lock_guard<std::mutex> lk(g_mtx);
+  ::mkdir("training_data", 0755);
+  bool isNew = std::ifstream(path).peek() == std::ifstream::traits_type::eof();
+  std::ofstream f(path, std::ios::app);
+  if (isNew)
+    f << header << "\n";
+  for (auto &l : lines)
+    f << l << "\n";
+  lines.clear();
+}
+
+inline std::string GetRegionId(const std::string &dagId) {
+  static std::unordered_map<std::string, long> ids;
+  static long nextId = 0;
+  std::lock_guard<std::mutex> lk(g_mtx);
+  auto it = ids.find(dagId);
+  if (it == ids.end()) {
+    it = ids.emplace(dagId, nextId++).first;
+    ::mkdir("training_data", 0755);
+    bool isNew = std::ifstream(RegionsPath()).peek() ==
+                 std::ifstream::traits_type::eof();
+    std::ofstream f(RegionsPath(), std::ios::app);
+    if (isNew)
+      f << kRegionsHeader << "\n";
+    f << getpid() << "-" << it->second << "," << dagId << "\n";
+  }
+  return std::to_string(getpid()) + "-" + std::to_string(it->second);
+}
+} // namespace TrainingData
+#endif // COLLECT_TRAINING_DATA
+
+// Learned instruction-scorer trained offline (util/ACO/train_ml_score.py) on
+// COLLECT_TRAINING_DATA output and blended into PCPU_SelectInstruction's
+// ready-list ranking. Blend strength is ACO_ML_BLEND_ALPHA in sched.ini;
+// 0 (default) means the multiplier below is always 1, i.e. identical to
+// this being off. Zero overhead when compiled out.
+#define USE_ML_SCORE 1
+
+#if USE_ML_SCORE
+#include <cmath>
+#include "aco_ml_weights.h"
+
+// Standardized logistic regression: sigmoid(intercept + w . (x - mean)/std).
+// Feature order must match FEATURES in train_ml_score.py.
+inline double MLPredictGood(const double (&x)[kMLFeatureCount]) {
+  double z = kMLIntercept;
+  for (int i = 0; i < kMLFeatureCount; i++)
+    z += kMLWeight[i] * (x[i] - kMLMean[i]) / kMLStd[i];
+  return 1.0 / (1.0 + std::exp(-z));
+}
+#endif // USE_ML_SCORE
 
 ACOScheduler::ACOScheduler(DataDepGraph *dataDepGraph,
                            MachineModel *machineModel, InstCount upperBound,
@@ -97,6 +196,7 @@ ACOScheduler::ACOScheduler(DataDepGraph *dataDepGraph,
   use_tournament = schedIni.GetBool("ACO_TOURNAMENT");
   bias_ratio = schedIni.GetFloat("ACO_BIAS_RATIO");
   local_decay = schedIni.GetFloat("ACO_LOCAL_DECAY");
+  mlBlendAlpha_ = schedIni.GetFloat("ACO_ML_BLEND_ALPHA", 0.0f);
   print_aco_trace = schedIni.GetBool("ACO_TRACE");
   IsTwoPassEn = schedIni.GetBool("USE_TWO_PASS");
   weightedSecondPass = schedIni.GetBool("USE_WEIGHTED_SECOND_PASS");
@@ -2518,11 +2618,19 @@ InstSchedule *ACOScheduler::PCPU_FindOneSchedule(InstCount RPTarget,
                                                 ParallelCPUVars &pcpu,
                                                 std::atomic<int> &antsTerminated,
                                                 int kernelNum){
-  Logger::Info("FindOneSchedule, %d", thread);                                                
+  Logger::Info("FindOneSchedule, %d", thread);
   SchedInstruction *lastInst = NULL;
   ACOReadyListEntry LastInstInfo;
   InstSchedule *schedule;
   schedule = new InstSchedule(machMdl_, dataDepGraph_, true);
+#if COLLECT_TRAINING_DATA
+  TrainingData::tlAntId = TrainingData::g_nextAntId.fetch_add(1, std::memory_order_relaxed);
+  TrainingData::tlStep = 0;
+  TrainingData::tlSteps.clear();
+  // Worker threads are reused across many regions, so this must be
+  // refreshed every ant, not cached once per thread.
+  TrainingData::tlRegionId = TrainingData::GetRegionId(dataDepGraph_->GetDagID());
+#endif
   bool IsSecondPass = rgn_->IsSecondPass();
   bool unnecessarilyStalling = false;
   // The MaxPriority that we are getting from the ready list represents the maximum possible heuristic/key value that we can have
@@ -2641,6 +2749,17 @@ InstSchedule *ACOScheduler::PCPU_FindOneSchedule(InstCount RPTarget,
         // end schedule construction
         antsTerminated.fetch_add(1, std::memory_order_relaxed);
         pcpu_sched_vars.readyLs->clearReadyList();
+#if COLLECT_TRAINING_DATA
+        {
+          std::vector<std::string> outcome{
+              TrainingData::tlRegionId + "," +
+              std::to_string(TrainingData::tlAntId) + ",-1,-1," +
+              std::to_string(schedule->GetCrntLngth()) + "," +
+              std::to_string(schedule->getTotalStalls()) + ",1,-1"};
+          TrainingData::Flush(TrainingData::StepsPath(), TrainingData::kStepsHeader, TrainingData::tlSteps);
+          TrainingData::Flush(TrainingData::OutcomesPath(), TrainingData::kOutcomesHeader, outcome);
+        }
+#endif
         delete schedule;
         Logger::Info("Thread %d, returned early", thread);
         return NULL;
@@ -2658,11 +2777,25 @@ InstSchedule *ACOScheduler::PCPU_FindOneSchedule(InstCount RPTarget,
       PCPU_InitNewCycle_(pcpu_sched_vars);
   }
 
-  Logger::Info("Updating schedule cost, %d", thread); 
+  Logger::Info("Updating schedule cost, %d", thread);
   ((BBWithSpill *)rgn_)->PCPU_UpdateScheduleCost(schedule, pcpu);
   schedule->setIsZeroPerp(((BBWithSpill *)rgn_)->PCPU_ReturnPeakSpillCost(pcpu) == 0 );
   schedule->setOccupancy(((BBWithSpill *)rgn_)->PCPU_getOccupancy(pcpu));
-  Logger::Info("Thread, %d, Done", thread); 
+#if COLLECT_TRAINING_DATA
+  {
+    std::vector<std::string> outcome{
+        TrainingData::tlRegionId + "," +
+        std::to_string(TrainingData::tlAntId) + "," +
+        std::to_string(schedule->GetSpillCost()) + "," +
+        std::to_string(schedule->GetExecCost()) + "," +
+        std::to_string(schedule->GetCrntLngth()) + "," +
+        std::to_string(schedule->getTotalStalls()) + ",0," +
+        std::to_string(schedule->getOccupancy())};
+    TrainingData::Flush(TrainingData::StepsPath(), TrainingData::kStepsHeader, TrainingData::tlSteps);
+    TrainingData::Flush(TrainingData::OutcomesPath(), TrainingData::kOutcomesHeader, outcome);
+  }
+#endif
+  Logger::Info("Thread, %d, Done", thread);
   return schedule;
 }
 
@@ -2681,6 +2814,10 @@ InstCount ACOScheduler::PCPU_SelectInstruction(SchedInstruction *lastInst, InstC
   // calculate MaxScoringInst, and ScoreSum
   pheromone_t MaxScore = -1;
   InstCount MaxScoreIndx = 0;
+#if COLLECT_TRAINING_DATA || USE_ML_SCORE
+  HeurType maxHeurInRL = 0;
+  pheromone_t maxScoreInRL = -1;
+#endif
   ACOReadyList *readyLs = pcpu_sched_vars.readyLs;
   if (!readyLs)
     return -1;
@@ -2688,6 +2825,13 @@ InstCount ACOScheduler::PCPU_SelectInstruction(SchedInstruction *lastInst, InstC
   size_t readyListSize = readyLs->getReadyListSize();
   if (readyListSize == 0)
     return -1;
+
+#if USE_ML_SCORE
+  // Tracks which indices were actually scored this round (candidates
+  // skipped by a `continue` below keep a stale score from a previous call
+  // and must not be re-ranked by the ML pass).
+  std::vector<bool> mlScored(readyListSize, false);
+#endif
 
   readyLs->ScoreSum = 0;
   int lastInstId = lastInst ? lastInst->GetNum() : -1;
@@ -2796,7 +2940,52 @@ InstCount ACOScheduler::PCPU_SelectInstruction(SchedInstruction *lastInst, InstC
       MaxScoreIndx = I;
       MaxScore = IScore;
     }
+#if COLLECT_TRAINING_DATA || USE_ML_SCORE
+    if (Heur > maxHeurInRL) maxHeurInRL = Heur;
+    if (IScore > maxScoreInRL) maxScoreInRL = IScore;
+#endif
+#if USE_ML_SCORE
+    mlScored[I] = true;
+#endif
   }
+
+#if USE_ML_SCORE
+  if (mlBlendAlpha_ > 0.0) {
+    InstCount rpCostForML = ((BBWithSpill *)rgn)->PCPU_GetCrntSpillCost(pcpu);
+    pheromone_t newMaxScore = -1;
+    InstCount newMaxScoreIndx = 0;
+    pheromone_t newScoreSum = 0;
+    for (size_t I = 0; I < readyListSize; ++I) {
+      if (!mlScored[I])
+        continue;
+      double features[kMLFeatureCount] = {
+          (double)pcpu_sched_vars.crntCycleNum,
+          (double)rpCostForML,
+          (double)readyListSize,
+          (double)*pcpu_sched_vars.readyLs->getInstHeuristicAtIndex(I),
+          (double)*pcpu_sched_vars.readyLs->getInstScoreAtIndex(I),
+          (double)*pcpu_sched_vars.readyLs->getInstReadyOnAtIndex(I),
+          (double)maxHeurInRL,
+          (double)maxScoreInRL,
+      };
+      double pGood = MLPredictGood(features);
+      pheromone_t blended =
+          *pcpu_sched_vars.readyLs->getInstScoreAtIndex(I) *
+          std::pow(pGood, mlBlendAlpha_);
+      if (blended < 0.0000001)
+        blended = 0.0000001;
+      *pcpu_sched_vars.readyLs->getInstScoreAtIndex(I) = blended;
+      newScoreSum += blended;
+      if (blended > newMaxScore) {
+        newMaxScore = blended;
+        newMaxScoreIndx = I;
+      }
+    }
+    MaxScore = newMaxScore;
+    MaxScoreIndx = newMaxScoreIndx;
+    pcpu_sched_vars.readyLs->ScoreSum = newScoreSum;
+  }
+#endif
 
   if (MaxScore < 0)
     return -1;
@@ -2845,7 +3034,27 @@ InstCount ACOScheduler::PCPU_SelectInstruction(SchedInstruction *lastInst, InstC
       unnecessarilyStalling = true;
     else
       unnecessarilyStalling = false;
-  
+
+#if COLLECT_TRAINING_DATA
+  {
+    InstCount rpCost = ((BBWithSpill *)rgn)->PCPU_GetCrntSpillCost(pcpu);
+    std::string line = TrainingData::tlRegionId + "," +
+        std::to_string(TrainingData::tlAntId) + "," +
+        std::to_string(TrainingData::tlStep++) + "," +
+        std::to_string(pcpu_sched_vars.crntCycleNum) + "," +
+        std::to_string(rpCost) + "," +
+        std::to_string(readyListSize) + "," +
+        std::to_string(*pcpu_sched_vars.readyLs->getInstIdAtIndex(indx)) + "," +
+        std::to_string(*pcpu_sched_vars.readyLs->getInstHeuristicAtIndex(indx)) + "," +
+        TrainingData::Fmt(*pcpu_sched_vars.readyLs->getInstScoreAtIndex(indx)) + "," +
+        std::to_string(*pcpu_sched_vars.readyLs->getInstReadyOnAtIndex(indx)) + "," +
+        std::to_string(maxHeurInRL) + "," +
+        TrainingData::Fmt(maxScoreInRL) + "," +
+        (UseMax ? "1" : "0");
+    TrainingData::tlSteps.push_back(std::move(line));
+  }
+#endif
+
   //Logger::Info("Instruction Index, %d", indx);
   return indx;
 }
